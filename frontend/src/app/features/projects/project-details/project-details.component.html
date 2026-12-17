@@ -76,7 +76,11 @@
       </app-panel>
 
       <app-panel title="Document workflow" [subtitle]="workflowSubtitle()">
-        <a class="btn btn--primary" [routerLink]="['/projects',p.id,'forms']">Document forms and printable summary</a>
+        <p class="workflow-hint">
+          Fill the linked shipment forms in order: invoice, packing list, catch certificate, processing,
+          transport, bill of lading, health certificate, certificate of origin and shipping list.
+        </p>
+        <a class="btn btn--primary" [routerLink]="['/projects',p.id,'forms']">Open shipment forms</a>
       </app-panel>
 
       <app-panel title="Business partners">

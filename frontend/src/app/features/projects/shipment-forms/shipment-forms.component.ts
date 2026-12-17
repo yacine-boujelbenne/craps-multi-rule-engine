@@ -1,4 +1,4 @@
-import { Component, OnInit, inject, signal } from '@angular/core';
+import { Component, HostListener, OnInit, computed, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
@@ -19,12 +19,19 @@ import { AuthStore } from '../../../core/services/auth.store';
 import { NotificationService } from '../../../core/services/notification.service';
 import { Project, isApiProblemError } from '../../../core/models/project.model';
 import { ProjectProduct } from '../../../core/models/master-data.model';
+import { PageHeaderComponent } from '../../../shared/components/page-header/page-header.component';
+import { PanelComponent } from '../../../shared/components/panel/panel.component';
+import { BadgeTone, StatusBadgeComponent } from '../../../shared/components/status-badge/status-badge.component';
+import { IconComponent } from '../../../shared/components/icon/icon.component';
 
 type FormData = components['schemas']['ShipmentForms'];
+type FormSection = FormData['sections'][number];
+type FormRow = Record<string, string>;
+type SaveError = { sectionKey: string; field: string | null; message: string };
 
 @Component({
   selector: 'app-shipment-forms',
-  imports: [FormsModule, RouterLink],
+  imports: [FormsModule, RouterLink, PageHeaderComponent, PanelComponent, StatusBadgeComponent, IconComponent],
   templateUrl: './shipment-forms.component.html',
   styleUrl: './shipment-forms.component.scss',
 })
@@ -41,34 +48,87 @@ export class ShipmentFormsComponent implements OnInit {
   private readonly parties = inject(COMMERCIAL_PARTIES_SERVICE);
   private readonly auth = inject(AuthStore);
   private readonly notifications = inject(NotificationService);
+
   readonly id = this.route.snapshot.paramMap.get('id')!;
   readonly base = `${APP_CONFIG.apiBaseUrl}/projects/${this.id}/forms`;
+
   readonly loading = signal(true);
   readonly error = signal('');
   readonly saving = signal(false);
+  readonly savingKey = signal<string | null>(null);
   readonly dirty = signal(false);
+  readonly dirtyKeys = signal<string[]>([]);
+  readonly saveErrors = signal<SaveError[]>([]);
+  readonly activeSection = signal('INVOICE');
   private readonly unsaved = new Set<string>();
+  private readonly dataRevision = signal(0);
+
   readonly countries = signal<{ code: string; name: string }[]>([]);
   readonly companyDetails = signal<{ name: string; details: string[] }[]>([]);
   readonly pendingDetails = signal(0);
-  mark(key: string) {
-    this.unsaved.add(key);
-    this.dirty.set(true);
-  }
   readonly project = signal<Project | null>(null);
   readonly forms = signal<FormData | null>(null);
   readonly lines = signal<ProjectProduct[]>([]);
   readonly summary = signal<{ label: string; value: string }[]>([]);
   readonly productNames = signal<Record<string, string>>({});
   editable: string[] = [];
-  ngOnInit() {
+
+  protected readonly pageTitle = computed(() => {
+    const reference = this.project()?.reference;
+    return reference ? `Shipment forms — ${reference}` : 'Shipment forms';
+  });
+
+  protected readonly productTotals = computed(() => {
+    let cartons = 0;
+    let net = 0;
+    let gross = 0;
+    for (const line of this.lines()) {
+      cartons += line.cartonCount ?? 0;
+      net += Number.parseFloat(line.netWeightKg ?? '') || 0;
+      gross += Number.parseFloat(line.grossWeightKg ?? '') || 0;
+    }
+    return { cartons, net: Math.round(net * 1000) / 1000, gross: Math.round(gross * 1000) / 1000 };
+  });
+
+  /** Read-only rows derived from CATCH_CERTIFICATES for the Shipping List annex. */
+  protected readonly inheritedCatch = computed(() => {
+    this.dataRevision();
+    const rows = (this.forms()?.data?.['CATCH_CERTIFICATES'] ?? []) as FormRow[];
+    return rows
+      .map((row) => ({
+        vessel: (row['vessel'] ?? '').trim(),
+        registration: (row['registration'] ?? '').trim(),
+        lot: (row['lot'] ?? '').trim(),
+        rawKg: (row['rawKg'] ?? '').trim(),
+      }))
+      .filter((row) => row.vessel || row.registration || row.lot || row.rawKg);
+  });
+
+  protected readonly inheritedCatchTotal = computed(() => {
+    const total = this.inheritedCatch().reduce((sum, row) => sum + (Number.parseFloat(row.rawKg) || 0), 0);
+    return Math.round(total * 1000) / 1000;
+  });
+
+  ngOnInit(): void {
     this.load();
   }
-  load() {
+
+  @HostListener('window:beforeunload', ['$event'])
+  protected warnBeforeUnload(event: BeforeUnloadEvent): void {
+    if (this.dirty()) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  }
+
+  load(): void {
     if (this.dirty() && !window.confirm('Discard unsaved changes and reload?')) return;
     this.loading.set(true);
     this.error.set('');
     this.companyDetails.set([]);
+    this.productNames.set({});
+    this.pendingDetails.set(0);
+    this.saveErrors.set([]);
     forkJoin({
       project: this.projects.get(this.id),
       forms: this.http.get<FormData>(this.base),
@@ -143,8 +203,9 @@ export class ShipmentFormsComponent implements OnInit {
               this.pendingDetails.update((n) => n - 1);
             },
           });
+        const prepared = this.prepare(r.forms);
         this.project.set(r.project);
-        this.forms.set(this.prepare(r.forms));
+        this.forms.set(prepared);
         this.lines.set(r.products);
         this.editable = r.permissions.editableForms;
         const company = (id: string | null) =>
@@ -190,9 +251,12 @@ export class ShipmentFormsComponent implements OnInit {
               this.pendingDetails.update((n) => n - 1);
             },
           });
-        this.loading.set(false);
         this.unsaved.clear();
+        this.dirtyKeys.set([]);
         this.dirty.set(false);
+        this.saveErrors.set([]);
+        this.activeSection.set(prepared.sections[0]?.key ?? 'INVOICE');
+        this.loading.set(false);
       },
       error: () => {
         this.error.set('Unable to load shipment data.');
@@ -200,50 +264,178 @@ export class ShipmentFormsComponent implements OnInit {
       },
     });
   }
-  private prepare(forms: FormData) {
+
+  private prepare(forms: FormData): FormData {
     for (const section of forms.sections) forms.data[section.key] ??= [{}];
     return forms;
   }
-  canEdit(key: string) {
+
+  protected canEdit(key: string): boolean {
     return this.auth.isAdmin() || this.editable.includes(key);
   }
-  add(key: string) {
+
+  protected rows(key: string): FormRow[] {
+    return (this.forms()?.data?.[key] ?? []) as FormRow[];
+  }
+
+  protected mark(key: string): void {
+    this.unsaved.add(key);
+    this.dirtyKeys.set([...this.unsaved]);
+    this.dirty.set(true);
+    this.dataRevision.update((n) => n + 1);
+    this.clearErrors(key);
+  }
+
+  protected updateField(key: string, row: FormRow, fieldKey: string, value: string): void {
+    row[fieldKey] = value;
+    this.mark(key);
+  }
+
+  protected add(key: string): void {
     this.forms()!.data[key].push({});
     this.mark(key);
   }
-  remove(key: string, index: number) {
+
+  protected remove(key: string, index: number): void {
     this.forms()!.data[key].splice(index, 1);
     this.mark(key);
   }
-  save(key: string) {
-    const forms = this.forms()!;
+
+  protected isDirty(key: string): boolean {
+    return this.dirtyKeys().includes(key);
+  }
+
+  protected sectionFilled(section: FormSection): number {
+    return this.rows(section.key).reduce(
+      (count, row) => count + section.fields.filter((field) => (row[field.key] ?? '').trim() !== '').length,
+      0,
+    );
+  }
+
+  protected sectionTotal(section: FormSection): number {
+    return this.rows(section.key).length * section.fields.length;
+  }
+
+  protected sectionStatus(section: FormSection): { label: string; tone: BadgeTone } {
+    const total = this.sectionTotal(section);
+    const filled = this.sectionFilled(section);
+    if (total === 0 || filled === 0) return { label: 'Empty', tone: 'neutral' };
+    if (filled === total) return { label: 'Complete', tone: 'success' };
+    return { label: 'In progress', tone: 'info' };
+  }
+
+  protected fieldError(sectionKey: string, fieldKey: string): string | null {
+    return (
+      this.saveErrors().find((item) => item.sectionKey === sectionKey && item.field === fieldKey)?.message ??
+      null
+    );
+  }
+
+  protected sectionError(sectionKey: string): string | null {
+    return (
+      this.saveErrors().find((item) => item.sectionKey === sectionKey && item.field === null)?.message ?? null
+    );
+  }
+
+  protected jumpTo(key: string): void {
+    this.activeSection.set(key);
+    const element = document.getElementById(`section-${key}`);
+    element?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }
+
+  protected save(key: string): void {
+    if (!this.canEdit(key) || this.saving()) return;
     this.saving.set(true);
-    this.http
+    this.savingKey.set(key);
+    this.clearErrors(key);
+    this.putSection(key).subscribe({
+      next: (saved) => {
+        const forms = this.forms()!;
+        forms.projectVersion = saved.projectVersion;
+        this.clearDirty(key);
+        this.saving.set(false);
+        this.savingKey.set(null);
+        this.notifications.success('Section saved.');
+      },
+      error: (error: unknown) => {
+        this.saving.set(false);
+        this.savingKey.set(null);
+        this.handleSaveError(key, error);
+      },
+    });
+  }
+
+  protected saveAll(): void {
+    const keys = this.dirtyKeys();
+    if (!keys.length || this.saving()) return;
+    this.saving.set(true);
+    this.savingKey.set(null);
+    this.saveErrors.set([]);
+    const next = (index: number): void => {
+      if (index >= keys.length) {
+        this.saving.set(false);
+        this.notifications.success('All changes saved.');
+        return;
+      }
+      const key = keys[index];
+      this.savingKey.set(key);
+      this.putSection(key).subscribe({
+        next: (saved) => {
+          const forms = this.forms()!;
+          forms.projectVersion = saved.projectVersion;
+          this.clearDirty(key);
+          next(index + 1);
+        },
+        error: (error: unknown) => {
+          this.saving.set(false);
+          this.savingKey.set(null);
+          this.handleSaveError(key, error);
+        },
+      });
+    };
+    next(0);
+  }
+
+  protected print(): void {
+    window.print();
+  }
+
+  private putSection(key: string) {
+    const forms = this.forms()!;
+    return this.http
       .put<FormData>(`${this.base}/${key}`, {
         expectedProjectVersion: forms.projectVersion,
         data: forms.data[key],
       })
-      .pipe(catchError(toApiProblem))
-      .subscribe({
-        next: (saved) => {
-          // Preserve unsaved edits in other sections when the shared revision advances.
-          forms.projectVersion = saved.projectVersion;
-          this.unsaved.delete(key);
-          this.dirty.set(this.unsaved.size > 0);
-          this.saving.set(false);
-          this.notifications.success('Section saved.');
-        },
-        error: (error) => {
-          this.saving.set(false);
-          this.notifications.error(
-            isApiProblemError(error)
-              ? (error.problem.detail ?? 'Unable to save.')
-              : 'Unable to save. Reload if the shipment changed.',
-          );
-        },
-      });
+      .pipe(catchError(toApiProblem));
   }
-  print() {
-    window.print();
+
+  private clearDirty(key: string): void {
+    this.unsaved.delete(key);
+    this.dirtyKeys.set([...this.unsaved]);
+    this.dirty.set(this.unsaved.size > 0);
+  }
+
+  private clearErrors(key: string): void {
+    this.saveErrors.update((errors) => errors.filter((item) => item.sectionKey !== key));
+  }
+
+  private handleSaveError(key: string, error: unknown): void {
+    if (isApiProblemError(error)) {
+      const detail = error.problem.detail ?? 'Unable to save.';
+      const fieldErrors: SaveError[] = error.fieldErrors.map((item) => ({
+        sectionKey: key,
+        field: item.field ?? null,
+        message: item.message ?? detail,
+      }));
+      this.saveErrors.set(
+        fieldErrors.length ? fieldErrors : [{ sectionKey: key, field: null, message: detail }],
+      );
+      this.notifications.error(detail);
+    } else {
+      const message = 'Unable to save. Reload if the shipment changed.';
+      this.saveErrors.set([{ sectionKey: key, field: null, message }]);
+      this.notifications.error(message);
+    }
   }
 }

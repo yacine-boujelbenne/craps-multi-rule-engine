@@ -1889,6 +1889,8 @@ components:
                 type: string
               repeatable:
                 type: boolean
+              description:
+                type: string
               fields:
                 type: array
                 items:
@@ -1901,6 +1903,8 @@ components:
                     key:
                       type: string
                     label:
+                      type: string
+                    hint:
                       type: string
                     type:
                       type: string

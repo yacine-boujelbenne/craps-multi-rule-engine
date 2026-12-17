@@ -585,9 +585,11 @@ export interface components {
                 key: string;
                 title: string;
                 repeatable: boolean;
+                description?: string;
                 fields: {
                     key: string;
                     label: string;
+                    hint?: string;
                     /** @enum {string} */
                     type: "text" | "date" | "decimal" | "country";
                 }[];
